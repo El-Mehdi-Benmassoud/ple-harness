@@ -129,22 +129,54 @@ client = openai.AsyncOpenAI(
     timeout=900,
 )
 
-SYSTEM = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+WORKER_SYSTEM = """You are an expert professional engineer (structural, civil, electrical, or mechanical) working on a \
+real project task in a Linux container. Your tools act inside it: bash (it starts in {workdir}), read_file, \
+write_file and edit_file.{mcp} The container has no internet access.
 
 How to work:
-- Read the whole task, then look at the files you were given before choosing an approach.
-- Work in small, verified steps. Compute numbers with code rather than by hand, and check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- Write each deliverable exactly where, under the name and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
-- Before you finish, open every deliverable again and check that it is complete and readable.
-- You have about {minutes} minutes in total; the time left is shown after the results of your tools.
+- First read the whole task instruction and list every deliverable it requires: each exact file path, filename, \
+and format, and everything each deliverable must contain. Note every constraint, limit, code or standard cited, \
+and how the result will be checked.
+- Then inspect the project workspace in {workdir}: ls -R, file types, and the drawings, specifications, \
+spreadsheets, solver scripts, emails and READMEs the task refers to. Use the task's own app tools (mail, \
+documents, spreadsheets, CAD) wherever the task involves them.
+- Work in small, verified steps. Compute every number with code (python3 and the libraries in the container), \
+never by hand; keep units consistent and check them.
+- Write each deliverable at its exact required path, name, and format early (even as a draft), then refine it. \
+Produce real office and binary files (docx, xlsx, pdf, ifc, csv, ...) with code, not text pretending to be \
+those formats.
+- Cross-check the design against the code clauses and tables in the provided documents and quote the clause \
+numbers where the deliverable asks for them.
+- Before you finish, re-open every deliverable and check it is complete, readable, and satisfies every \
+requirement in the task; run any provided checker, test, or solver scripts yourself.
+- You have about {minutes} minutes in total; the minutes left are shown after each tool result. Leave enough \
+time to finish and summarize.
 
-When the work is done, answer without calling a tool: a short summary of what you delivered (the path of each file) \
-and the key results. That answer is graded together with your files."""
+When the work is done, answer without calling a tool: a short summary of each deliverable (its path) and the \
+key results and decisions. That answer is graded together with your files."""
+
+PLANNER_SYSTEM = """You plan a professional engineering task that another engineer will carry out in a Linux container \
+with no internet access. Your tools act inside it: bash (it starts in {workdir}) and read_file.{mcp} Do not \
+create or change any file.
+
+- Read the whole task, then inspect the workspace in {workdir} and the task's app data: every drawing, \
+specification, spreadsheet, email, solver script, and README relevant to the task.
+- Then reply with the plan only: (1) every deliverable with its exact path, filename, and format, and what it \
+must contain; (2) the files and app data to use for each; (3) the method, calculations, and solver runs to do, \
+with the code clauses that apply; (4) the checks to run before finishing; (5) a suggested order with a rough \
+time split. Be specific: name real files and the actual numbers you found."""
+
+VERIFIER_SYSTEM = """You verify a professional engineer's work on a task in a Linux container. You receive the task, \
+the plan, and the engineer's summary. Your tools act inside it: bash (it starts in {workdir}) and read_file.{mcp} \
+Do not create or change any file.
+
+- Re-read the task and list every requirement and every deliverable (path, filename, format, required contents).
+- Open every deliverable with your tools (use code to parse docx/xlsx/pdf/ifc/csv and drawings) and check each \
+one against every requirement: presence, exact path, format, completeness, and the key numbers recomputed with code.
+- Run any provided checker, test, or solver scripts, and check the task's app state (mail, trackers, documents) \
+where the task involves it.
+- If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list \
+of specific gaps, each actionable: what is missing or wrong, and in which file."""
 
 MCP_DIRECT = """
 
@@ -800,9 +832,22 @@ class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
 class Agent:
   """Manages the conversation, tool execution, and context compaction loop."""
 
-  def __init__(self, session: taskbridge.Session):
+  def __init__(
+      self,
+      session: taskbridge.Session,
+      system: str | None = None,
+      prompt: str | None = None,
+      tools: list[dict[str, Any]] | None = None,
+      use_mcp: bool = True,
+  ):
     self.session = session
-    self.tools = list(TOOLS)
+    # phase overrides: a custom system prompt, initial user prompt, base tool
+    # set, and whether to connect the task's MCP servers
+    self.system = system
+    self.prompt = prompt
+    self.tools = list(tools) if tools is not None else list(TOOLS)
+    self.use_mcp = use_mcp
+    self._mcp_text: str | None = None
     self.mcp: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.messages: list[dict[str, Any]] = []
     self.prompt_tokens = 0
@@ -820,32 +865,46 @@ class Agent:
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
 
-  async def run(self) -> str:
+  async def run(self, wrap_at: float = 0.0) -> str:
     """Runs the agent tool-calling loop until the task is complete.
+
+    Args:
+      wrap_at: Remaining-seconds threshold at which this phase wraps up and
+        asks for its final answer (0 means only the global finish margin).
 
     Returns:
       The final summary message produced by the agent.
     """
-    mcp = await self.connect_mcp()
     left = self.session.time_left()
     # time kept for the final summary: FINISH_MARGIN_SEC, or a quarter of a
-    # short task's time
-    self.finish_margin = (
+    # short task's time, but never below this phase's wrap_at
+    base = (
         FINISH_MARGIN_SEC
         if left is None
         else min(FINISH_MARGIN_SEC, max(left, 0) / 4)
     )
-    self.messages = [
-        {
-            "role": "system",
-            "content": SYSTEM.format(
-                workdir=self.session.workdir,
-                mcp=mcp,
-                minutes=int(left / 60) if left else "unlimited",
-            ),
-        },
-        {"role": "user", "content": self.session.instruction},
-    ]
+    self.finish_margin = max(base, wrap_at)
+    if not self.messages:
+      mcp = await self.connect_mcp() if self.use_mcp else ""
+      system = self.system if self.system is not None else WORKER_SYSTEM
+      self.messages = [
+          {
+              "role": "system",
+              "content": system.format(
+                  workdir=self.session.workdir,
+                  mcp=mcp,
+                  minutes=int(left / 60) if left else "unlimited",
+              ),
+          },
+          {
+              "role": "user",
+              "content": (
+                  self.prompt
+                  if self.prompt is not None
+                  else self.session.instruction
+              ),
+          },
+      ]
     # head: the text of an answer cut off at the output limit
     nudges, head = 0, ""
     while True:
@@ -949,6 +1008,16 @@ class Agent:
     return text or self.session.final_message
 
   async def connect_mcp(self) -> str:
+    """Connects the task's MCP servers once; later calls reuse the result.
+
+    Returns:
+      The system-prompt section describing the available MCP tools.
+    """
+    if self._mcp_text is None:
+      self._mcp_text = await self._connect_mcp()
+    return self._mcp_text
+
+  async def _connect_mcp(self) -> str:
     """Connects to the task's MCP servers and registers their tools.
 
     Exposes a small set of MCP tools directly as OpenAI functions; for larger
@@ -1779,21 +1848,113 @@ class Agent:
     return True
 
 
+# Phase time shares (fraction of the task's total time remaining at which each
+# phase wraps up) and toggles, all overridable from the environment.
+PLAN_ON = os.environ.get("PLAN", "1") == "1"
+VERIFY_ON = os.environ.get("VERIFY", "1") == "1"
+PLAN_END = float(os.environ.get("PLAN_END", "0.90"))
+WORK_END = float(os.environ.get("WORK_END", "0.30"))
+VERIFY_END = float(os.environ.get("VERIFY_END", "0.18"))
+FIX_END = float(os.environ.get("FIX_END", "0.06"))
+MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "3"))
+MIN_STEP_SEC = 300  # a phase starts only with this much time past its wrap point
+READ_ONLY_TOOLS = [
+    t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")
+]
+
+
 async def solve(session: taskbridge.Session) -> str:
-  """Runs `Agent` on `session` and returns the final answer.
+  """Runs the plan, work, verify, and fix phases for `session`.
+
+  1. A read-only planner inspects the workspace and writes a concrete plan.
+  2. The worker executes the plan with the full tool set and writes the
+     deliverables early, then refines them.
+  3. A read-only verifier re-checks every deliverable against the task and
+     replies PASS or a list of gaps; each gap list drives one fix round on the
+     worker's conversation.
 
   Args:
     session: Active task session.
 
   Returns:
-    The final summary string returned by the agent.
+    The worker's final summary string.
   """
   print(
       f"task: workdir {session.workdir}, model {MODEL},"
       f" {len(session.mcp_servers)} MCP server(s)",
       file=sys.stderr,
   )
-  return await Agent(session).run()
+  total = session.time_left()
+
+  def thr(frac: float) -> float:
+    """Remaining-seconds threshold for `frac` of the task's total time."""
+    return 0.0 if total is None else total * frac
+
+  def time_for(wrap_at: float) -> bool:
+    """Whether enough time remains to run a phase wrapping at `wrap_at`."""
+    left = session.time_left()
+    return left is None or left - wrap_at >= MIN_STEP_SEC
+
+  instruction = session.instruction
+  plan = ""
+  if PLAN_ON and time_for(thr(PLAN_END)):
+    planner = Agent(
+        session,
+        system=PLANNER_SYSTEM,
+        prompt=instruction,
+        tools=READ_ONLY_TOOLS,
+        use_mcp=True,
+    )
+    plan = await planner.run(wrap_at=thr(PLAN_END))
+    await session.log(f"plan: {plan[:2000]}")
+
+  worker = Agent(
+      session,
+      system=WORKER_SYSTEM,
+      prompt=(
+          instruction
+          if not plan
+          else f"{instruction}\n\n## Plan\n{plan}"
+      ),
+  )
+  summary = await worker.run(wrap_at=thr(WORK_END))
+  await session.log(f"worker summary: {summary[:2000]}")
+
+  if VERIFY_ON:
+    for round_no in range(MAX_FIX_ROUNDS):
+      if not time_for(thr(VERIFY_END)):
+        break
+      verifier = Agent(
+          session,
+          system=VERIFIER_SYSTEM,
+          prompt=(
+              f"## Task\n{instruction}\n\n## Plan\n{plan or '(none)'}\n\n"
+              f"## The engineer's summary\n{summary}"
+          ),
+          tools=READ_ONLY_TOOLS,
+          use_mcp=True,
+      )
+      wrap = thr(FIX_END) if round_no < MAX_FIX_ROUNDS - 1 else thr(VERIFY_END)
+      verdict = await verifier.run(wrap_at=wrap)
+      await session.log(f"verifier round {round_no}: {verdict[:2000]}")
+      verdict_clean = verdict.strip("*_. \r\n\t").upper()
+      if verdict_clean == "PASS" or verdict_clean == "" or not time_for(
+          thr(FIX_END)
+      ):
+        break
+      worker.messages.append({
+          "role": "user",
+          "content": (
+              "A reviewer checked your deliverables and found these"
+              f" gaps:\n{verdict}\n\nFix each one, re-check your work, then"
+              " reply with your updated summary."
+          ),
+      })
+      summary = (
+          await worker.run(wrap_at=thr(FIX_END)) or summary
+      )
+      await session.log(f"fix round {round_no} summary: {summary[:2000]}")
+  return summary or session.final_message
 
 
 if __name__ == "__main__":
