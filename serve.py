@@ -1854,7 +1854,6 @@ PLAN_ON = os.environ.get("PLAN", "1") == "1"
 VERIFY_ON = os.environ.get("VERIFY", "1") == "1"
 PLAN_END = float(os.environ.get("PLAN_END", "0.90"))
 WORK_END = float(os.environ.get("WORK_END", "0.30"))
-VERIFY_END = float(os.environ.get("VERIFY_END", "0.18"))
 FIX_END = float(os.environ.get("FIX_END", "0.06"))
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "3"))
 MIN_STEP_SEC = 300  # a phase starts only with this much time past its wrap point
@@ -1922,8 +1921,12 @@ async def solve(session: taskbridge.Session) -> str:
 
   if VERIFY_ON:
     for round_no in range(MAX_FIX_ROUNDS):
-      if not time_for(thr(VERIFY_END)):
+      left = session.time_left()
+      if left is None or left < thr(FIX_END) + MIN_STEP_SEC:
         break
+      # the verifier wraps at the midpoint between now and the fix deadline, so
+      # a fix round can still run afterwards
+      wrap = thr(FIX_END) + (left - thr(FIX_END)) / 2
       verifier = Agent(
           session,
           system=VERIFIER_SYSTEM,
@@ -1934,7 +1937,6 @@ async def solve(session: taskbridge.Session) -> str:
           tools=READ_ONLY_TOOLS,
           use_mcp=True,
       )
-      wrap = thr(FIX_END) if round_no < MAX_FIX_ROUNDS - 1 else thr(VERIFY_END)
       verdict = await verifier.run(wrap_at=wrap)
       await session.log(f"verifier round {round_no}: {verdict[:2000]}")
       verdict_clean = verdict.strip("*_. \r\n\t").upper()
