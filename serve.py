@@ -1940,8 +1940,10 @@ async def solve(session: taskbridge.Session) -> str:
       verdict = await verifier.run(wrap_at=wrap)
       await session.log(f"verifier round {round_no}: {verdict[:2000]}")
       verdict_clean = verdict.strip("*_. \r\n\t").upper()
-      if verdict_clean == "PASS" or verdict_clean == "" or not time_for(
-          thr(FIX_END)
+      if (
+          verdict_clean.startswith("PASS")
+          or verdict_clean == ""
+          or not time_for(thr(FIX_END))
       ):
         break
       worker.messages.append({
