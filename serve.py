@@ -1856,6 +1856,10 @@ PLAN_END = float(os.environ.get("PLAN_END", "0.90"))
 WORK_END = float(os.environ.get("WORK_END", "0.30"))
 FIX_END = float(os.environ.get("FIX_END", "0.06"))
 MAX_FIX_ROUNDS = int(os.environ.get("MAX_FIX_ROUNDS", "3"))
+# per-phase wall-clock caps (seconds), so a chatty planner/verifier cannot eat
+# the whole task even on a long one
+PLAN_MAX_SEC = int(os.environ.get("PLAN_MAX_SEC", "1800"))
+VERIFY_MAX_SEC = int(os.environ.get("VERIFY_MAX_SEC", "1800"))
 MIN_STEP_SEC = 300  # a phase starts only with this much time past its wrap point
 READ_ONLY_TOOLS = [
     t for t in TOOLS if t["function"]["name"] in ("bash", "read_file")
@@ -1904,7 +1908,11 @@ async def solve(session: taskbridge.Session) -> str:
         tools=READ_ONLY_TOOLS,
         use_mcp=True,
     )
-    plan = await planner.run(wrap_at=thr(PLAN_END))
+    left = session.time_left()
+    plan_wrap = thr(PLAN_END)
+    if left is not None:
+      plan_wrap = min(plan_wrap, max(left - PLAN_MAX_SEC, 0.0))
+    plan = await planner.run(wrap_at=plan_wrap)
     await session.log(f"plan: {plan[:2000]}")
 
   worker = Agent(
@@ -1924,9 +1932,11 @@ async def solve(session: taskbridge.Session) -> str:
       left = session.time_left()
       if left is None or left < thr(FIX_END) + MIN_STEP_SEC:
         break
-      # the verifier wraps at the midpoint between now and the fix deadline, so
-      # a fix round can still run afterwards
+      # the verifier wraps at the midpoint between now and the fix deadline
+      # (so a fix round can still run afterwards), but never runs longer than
+      # VERIFY_MAX_SEC
       wrap = thr(FIX_END) + (left - thr(FIX_END)) / 2
+      wrap = min(wrap, max(left - VERIFY_MAX_SEC, thr(FIX_END)))
       verifier = Agent(
           session,
           system=VERIFIER_SYSTEM,
